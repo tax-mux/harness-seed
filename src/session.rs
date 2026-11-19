@@ -1,14 +1,17 @@
 use std::fmt::Write;
 
+use serde::{Deserialize, Serialize};
+
 /// 完了した 1 REPL ターン（ユーザー入力と最終回答）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PastTurn {
     pub user_input: String,
     pub answer: String,
 }
 
 /// Previous turns をプロンプトに載せるか（記憶 RAG の `work_log` と揃える）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionPromptPolicy {
     /// 作業ログ経路: 直近ターンを載せる。
     IncludePrior,
@@ -18,7 +21,9 @@ pub enum SessionPromptPolicy {
 }
 
 /// REPL セッション内の短期記憶（直近 N ターンをプロンプトへ注入）。
-#[derive(Debug, Clone)]
+///
+/// JSON で出し入れできる（#2562）。ワイヤの `session_export` / `session_import` は protocol 側。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionMemory {
     turns: Vec<PastTurn>,
     max_turns: usize,
@@ -60,6 +65,14 @@ impl SessionMemory {
         let mut s = Self::new(max_turns);
         s.max_chars_per_field = max_chars_per_field.max(1);
         s
+    }
+
+    pub fn max_turns(&self) -> usize {
+        self.max_turns
+    }
+
+    pub fn max_chars_per_field(&self) -> usize {
+        self.max_chars_per_field
     }
 
     pub fn len(&self) -> usize {
@@ -174,5 +187,34 @@ mod tests {
         s.push_turn("x", "abcdefghijklmnop");
         assert!(s.turns()[0].answer.chars().count() <= 11);
         assert!(s.turns()[0].answer.len() < "abcdefghijklmnop".len());
+    }
+
+    #[test]
+    fn json_round_trip_preserves_turns_limits_and_policy() {
+        let mut s = SessionMemory::with_limits(3, 100);
+        s.set_prompt_policy(SessionPromptPolicy::IncludePrior);
+        s.push_turn("q1", "a1");
+        s.push_turn("q2", "a2");
+
+        let json = serde_json::to_string(&s).expect("serialize");
+        let restored: SessionMemory = serde_json::from_str(&json).expect("deserialize");
+
+        assert_eq!(restored, s);
+        assert_eq!(restored.max_turns(), 3);
+        assert_eq!(restored.max_chars_per_field(), 100);
+        assert_eq!(restored.prompt_policy(), SessionPromptPolicy::IncludePrior);
+        assert_eq!(restored.turns().len(), 2);
+        assert_eq!(restored.turns()[0].user_input, "q1");
+        assert_eq!(restored.turns()[1].answer, "a2");
+        assert!(restored.format_for_prompt().contains("q1"));
+    }
+
+    #[test]
+    fn json_round_trip_empty_session() {
+        let s = SessionMemory::new(8);
+        let json = serde_json::to_string(&s).expect("serialize");
+        let restored: SessionMemory = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(restored, s);
+        assert!(restored.is_empty());
     }
 }

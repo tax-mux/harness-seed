@@ -13,6 +13,7 @@ use crate::line_io::{read_line_lossy, reject_lossy_line};
 use crate::plan::{PlanArtifact, Subtask};
 use crate::react::{ReActError, ReActLoop, SubtaskExecResult, TurnResult};
 use crate::runtime::RuntimeEnvironment;
+use crate::session::SessionMemory;
 
 /// ワイヤプロトコルのスキーマバージョン。
 pub const WIRE_VERSION: u32 = 1;
@@ -29,6 +30,12 @@ pub enum WireRequest {
     },
     /// REPL 短期記憶をクリア。
     SessionClear,
+    /// 短期記憶を JSON で取り出す（ホスト側でユーザー単位保存する用）。
+    SessionExport,
+    /// 短期記憶を JSON から復元する。失敗時は既存セッションを変更しない。
+    SessionImport {
+        session: SessionMemory,
+    },
     /// 接続確認・環境情報。
     Ping,
 }
@@ -78,6 +85,19 @@ pub enum WireResponse {
         version: u32,
         ok: bool,
         session_turns: usize,
+    },
+    SessionExport {
+        version: u32,
+        ok: bool,
+        session_turns: usize,
+        session: SessionMemory,
+    },
+    SessionImport {
+        version: u32,
+        ok: bool,
+        session_turns: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<WireErrorBody>,
     },
     Ping {
         version: u32,
@@ -195,11 +215,39 @@ impl<E: AgentBrain> ReActLoop<E> {
                     session_turns: self.session.len(),
                 }
             }
+            WireRequest::SessionExport => WireResponse::SessionExport {
+                version: WIRE_VERSION,
+                ok: true,
+                session_turns: self.session.len(),
+                session: self.session.clone(),
+            },
+            WireRequest::SessionImport { session } => self.handle_session_import(session),
             WireRequest::Ping => WireResponse::Ping {
                 version: WIRE_VERSION,
                 runtime: runtime_dto(&self.blocks.runtime),
                 harness_version: crate::VERSION,
             },
+        }
+    }
+
+    fn handle_session_import(&mut self, session: SessionMemory) -> WireResponse {
+        if let Err(message) = validate_session_blob(&session) {
+            return WireResponse::SessionImport {
+                version: WIRE_VERSION,
+                ok: false,
+                session_turns: self.session.len(),
+                error: Some(WireErrorBody {
+                    code: "invalid_session".into(),
+                    message,
+                }),
+            };
+        }
+        self.session = session;
+        WireResponse::SessionImport {
+            version: WIRE_VERSION,
+            ok: true,
+            session_turns: self.session.len(),
+            error: None,
         }
     }
 
@@ -298,6 +346,17 @@ fn runtime_dto(env: &RuntimeEnvironment) -> RuntimeDto {
         shell_label: env.shell_label.clone(),
         shell_program: env.shell_program.clone(),
     }
+}
+
+/// import 前の意味チェック。失敗時は既存セッションを置換しない。
+fn validate_session_blob(session: &SessionMemory) -> Result<(), String> {
+    if session.max_turns() == 0 {
+        return Err("max_turns must be >= 1".into());
+    }
+    if session.max_chars_per_field() == 0 {
+        return Err("max_chars_per_field must be >= 1".into());
+    }
+    Ok(())
 }
 
 fn trace_dto(trace: &TurnTrace, max_obs: Option<usize>) -> TraceDto {
@@ -405,7 +464,7 @@ pub fn run_json_repl<E: AgentBrain>(
 
     eprintln!("HarnessSeed JSON REPL — one JSON object per line (protocol v{WIRE_VERSION})");
     eprintln!("runtime: {}", loop_engine.blocks.runtime.summary_line());
-    eprintln!("request types: turn | session_clear | ping");
+    eprintln!("request types: turn | session_clear | session_export | session_import | ping");
 
     while let Some((line, lossy)) = read_line_lossy(&mut reader)? {
         let trimmed = line.trim();
@@ -477,5 +536,73 @@ mod tests {
         let mut react = ReActLoop::with_defaults(SimpleRuleBrain::new());
         let out = react.handle_wire_json("not json").unwrap_err();
         assert!(matches!(out, ProtocolError::JsonParse(_)));
+    }
+
+    #[test]
+    fn session_export_import_restores_previous_turns() {
+        use crate::session::SessionPromptPolicy;
+
+        let mut react = ReActLoop::with_defaults(SimpleRuleBrain::new());
+        react.run_turn("help").unwrap();
+        react
+            .session
+            .set_prompt_policy(SessionPromptPolicy::IncludePrior);
+        assert_eq!(react.session.len(), 1);
+        let prior = react.session.format_for_prompt();
+        assert!(prior.contains("help"));
+
+        let export_out = react
+            .handle_wire_json(r#"{"type":"session_export"}"#)
+            .unwrap();
+        let export: Value = serde_json::from_str(&export_out).unwrap();
+        assert_eq!(export["type"], "session_export");
+        assert_eq!(export["ok"], true);
+        assert_eq!(export["session_turns"], 1);
+
+        let clear_out = react
+            .handle_wire_json(r#"{"type":"session_clear"}"#)
+            .unwrap();
+        let clear: Value = serde_json::from_str(&clear_out).unwrap();
+        assert_eq!(clear["session_turns"], 0);
+        assert!(react.session.format_for_prompt().is_empty());
+
+        let import_body = serde_json::json!({
+            "type": "session_import",
+            "session": export["session"],
+        });
+        let import_out = react
+            .handle_wire_json(&import_body.to_string())
+            .unwrap();
+        let import: Value = serde_json::from_str(&import_out).unwrap();
+        assert_eq!(import["type"], "session_import");
+        assert_eq!(import["ok"], true);
+        assert_eq!(import["session_turns"], 1);
+        assert_eq!(react.session.format_for_prompt(), prior);
+    }
+
+    #[test]
+    fn session_import_rejects_zero_max_turns_without_clobbering() {
+        let mut react = ReActLoop::with_defaults(SimpleRuleBrain::new());
+        react.run_turn("help").unwrap();
+        assert_eq!(react.session.len(), 1);
+
+        let bad = r#"{"type":"session_import","session":{"turns":[],"max_turns":0,"max_chars_per_field":100,"prompt_policy":"omit_prior"}}"#;
+        let out = react.handle_wire_json(bad).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["type"], "session_import");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"]["code"], "invalid_session");
+        assert_eq!(react.session.len(), 1);
+    }
+
+    #[test]
+    fn session_import_malformed_session_is_json_parse_error() {
+        let mut react = ReActLoop::with_defaults(SimpleRuleBrain::new());
+        react.run_turn("help").unwrap();
+        let err = react
+            .handle_wire_json(r#"{"type":"session_import","session":"nope"}"#)
+            .unwrap_err();
+        assert!(matches!(err, ProtocolError::JsonParse(_)));
+        assert_eq!(react.session.len(), 1);
     }
 }
