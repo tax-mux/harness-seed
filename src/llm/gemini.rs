@@ -1,6 +1,7 @@
 use std::io::Read;
 
 use reqwest::blocking::Client;
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -73,6 +74,16 @@ impl GeminiConnector {
 
     pub fn config(&self) -> &LlmConfig {
         &self.config
+    }
+
+    /// API キーは URL クエリではなくヘッダで送る（ログ・プロキシ経由の漏洩を避ける）。
+    fn auth_headers(api_key: &str) -> Result<HeaderMap, ConnectorError> {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-goog-api-key",
+            HeaderValue::from_str(api_key).map_err(|e| ConnectorError::Config(e.to_string()))?,
+        );
+        Ok(headers)
     }
 
     fn partition_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<serde_json::Value>) {
@@ -211,13 +222,18 @@ impl LlmConnector for GeminiConnector {
         }
 
         let url = format!(
-            "{}/models/{}:generateContent?key={}",
-            self.config.base_url, self.config.model, api_key
+            "{}/models/{}:generateContent",
+            self.config.base_url, self.config.model
         );
 
         let body = self.build_request_body(messages)?;
 
-        let response = self.client.post(&url).json(&body).send()?;
+        let response = self
+            .client
+            .post(&url)
+            .headers(Self::auth_headers(api_key)?)
+            .json(&body)
+            .send()?;
         let status = response.status();
         let text = response.text()?;
         if !status.is_success() {
@@ -284,13 +300,14 @@ impl LlmConnector for GeminiConnector {
 
         // Gemini のストリーミング専用のエンドポイント（SSE）。
         let url = format!(
-            "{}/models/{}:streamGenerateContent?alt=sse&key={}",
-            self.config.base_url, self.config.model, api_key
+            "{}/models/{}:streamGenerateContent?alt=sse",
+            self.config.base_url, self.config.model
         );
 
         let request = self
             .client
             .post(&url)
+            .headers(Self::auth_headers(api_key)?)
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(&body);
         let mut response = request.send()?;
@@ -452,6 +469,16 @@ mod tests {
                     Err(_) => break,
                 }
             }
+            let req = String::from_utf8_lossy(&acc);
+            assert!(
+                req.to_ascii_lowercase().contains("x-goog-api-key: test-key"),
+                "API key must be sent via x-goog-api-key header, not URL: {req}"
+            );
+            let forbidden_in_url = [format!("{}key=", '?'), format!("{}key=", '&')];
+            assert!(
+                forbidden_in_url.iter().all(|p| !req.contains(p)),
+                "API key must not appear in the request URL: {req}"
+            );
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
             );
